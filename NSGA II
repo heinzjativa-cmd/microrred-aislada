@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+NSGA-II wrapper for microgrid design optimization (parcheado).
+
+Salida:
+ - pareto_results_full.csv  -> todo el frente de Pareto (todas las soluciones)
+ - best_designs.csv         -> 3 filas etiquetadas: best_knee, cheapest, most_expensive
+
+Uso de ejemplo:
+ python3 nsga2_microgrid_patched.py --pv-file outputs/pv_scenarios.npz --load-file demanda.csv \
+    --diesel-price 0.75 --scenarios-to-use 150 --workers 4 --pop-size 80 --n-gen 100
+"""
+import argparse
+import logging
+import tempfile
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import multiprocessing as mp
+import matplotlib.pyplot as plt
+import os
+import sys
+from pymoo.core.problem import Problem
+from pymoo.algorithms.moo.nsga2 import NSGA2
+from pymoo.operators.sampling.rnd import FloatRandomSampling
+from pymoo.operators.crossover.sbx import SBX
+from pymoo.operators.mutation.pm import PM
+from pymoo.termination import get_termination
+from pymoo.optimize import minimize
+from tqdm import tqdm
+
+# Optional numba
+try:
+    from numba import njit
+    NUMBA_AVAILABLE = True
+except Exception:
+    njit = None
+    NUMBA_AVAILABLE = False
+
+# ------------------ Constants / defaults ------------------
+PV_DEGRAD = 0.005
+BATT_DEGRAD = 0.02
+BATT_SELF_DIS = 0.001
+GEN_MIN_LOAD = 0.30
+GEN_MIN_RUNTIME = 2
+GEN_RAMP = 0.90
+GEN_START_COST_USD = 8.0
+N_YEARS = 20
+DISCOUNT_RATE = 0.08
+OM_RATE = 0.03
+
+
+# Globals for workers (populated in initializer)
+PV_SCENARIOS = None
+LOAD_PROFILE = None
+DIESEL_PRICE = None
+DOD_MAX = None
+TEMP_AVG = None
+COST_PV = None
+COST_BATT = None
+COST_INV = None
+COST_GEN = None
+INFLATION_RATE = 0.0
+
+# ------------------ Simulation core ------------------
+def simulate_year_py(pv_profile, load_profile, pv_kWp, batt_kWh, inv_kW, gen_kW,
+                     year_idx, diesel_price, dod_max, temp_avg):
+    """
+    Simula 1 año horario (pv_profile normalizado kW/kWp por hora).
+    Devuelve: fuel_l [L], served [kWh], unmet [kWh], outage_h [h], interrupts [#]
+    """
+    hours = len(load_profile)
+    pv_eff = max(0.0, (1.0 - PV_DEGRAD) ** year_idx)
+    batt_cap = max(1e-6, batt_kWh * max(0.0, (1.0 - BATT_DEGRAD) ** year_idx))
+    soc = min(batt_cap, max(0.0, 0.5 * batt_cap))
+    soc_min = batt_cap * (1.0 - dod_max)
+    p_batt_max = min(max(1e-6, inv_kW), max(1e-6, 0.5 * batt_cap))
+    fuel_l = served = unmet = outage_h = interrupts = 0.0
+    gen_on = False
+    gen_prev_out = 0.0
+    gen_runtime_left = 0
+    temp_factor = max(0.5, 1.0 + 0.001 * (15.0 - temp_avg))
+    # simple SOC-dependent efficiency modifier (mild)
+    prev_remaining = 0.0
+
+    for t in range(hours):
+        # self-discharge
+        soc -= soc * BATT_SELF_DIS
+        soc = max(0.0, soc)
+
+        pv_t = max(0.0, pv_profile[t] * pv_kWp * pv_eff)
+        demand = max(0.0, load_profile[t])
+
+        # PV -> load
+        pv_to_load = min(pv_t, demand)
+        served += pv_to_load
+        excess = max(0.0, pv_t - pv_to_load)
+        remaining = max(0.0, demand - pv_to_load)
+
+        # charge battery with excess
+        if excess > 1e-9 and soc < batt_cap and inv_kW > 0.0:
+            # simple charge eff 95% constant
+            charge = min(excess, inv_kW, p_batt_max, (batt_cap - soc) / 0.95)
+            charge = max(0.0, charge)
+            soc += charge * 0.95
+            soc = min(batt_cap, soc)
+
+        # discharge battery to serve remaining
+        if remaining > 1e-9 and soc > soc_min and inv_kW > 0.0:
+            discharge = min(inv_kW, p_batt_max, soc - soc_min)
+            discharge = max(0.0, discharge)
+            # efficiency that slightly degrades at low SOC
+            soc_frac = soc / (batt_cap + 1e-12)
+            batt_eff = 0.92 * (1.0 - 0.05 * (1.0 - soc_frac))  # between ~0.874 and 0.92
+            batt_eff = max(0.85, min(0.92, batt_eff))
+            delivered = min(discharge * batt_eff, remaining)
+            soc -= delivered / batt_eff
+            soc = max(soc_min, soc)
+            served += delivered
+            remaining -= delivered
+
+        # diesel generator
+        if remaining > 1e-9 and gen_kW > 0.0:
+            if not gen_on:
+                gen_on = True
+                gen_runtime_left = GEN_MIN_RUNTIME
+                # startup cost converted to liters via diesel_price (USD -> L)
+                fuel_l += GEN_START_COST_USD / max(1e-6, diesel_price)
+            gen_out = min(gen_kW, remaining, gen_prev_out + GEN_RAMP * gen_kW)
+            gen_out = max(0.0, gen_out)
+            load_frac = max(GEN_MIN_LOAD, gen_out / gen_kW if gen_kW > 0 else 1.0)
+            fuel_l += gen_out * (0.0846 + 0.2466 / load_frac) * temp_factor
+            served += gen_out
+            remaining -= gen_out
+            gen_prev_out = gen_out
+            gen_runtime_left = max(0, gen_runtime_left - 1)
+            if gen_runtime_left == 0 and remaining <= 1e-6:
+                gen_on = False
+
+        # unmet
+        if remaining > 1e-6:
+            unmet += remaining
+            outage_h += 1
+            if prev_remaining <= 1e-6:
+                interrupts += 1
+        prev_remaining = remaining
+
+    return fuel_l, max(0.0, served), max(0.0, unmet), outage_h, interrupts
+
+# point numba wrapper variable (to be assigned in workers)
+simulate_year_nb = simulate_year_py
+
+# ------------------ Evaluate design (aggregation / LCOE / metrics) ------------------
+def evaluate_design(design):
+    """
+    design: [pv_kWp, batt_kWh, inv_kW, gen_kW]
+    returns [LCOE, SAIDI, LPSP, SAIFI]
+    """
+    try:
+        pv_scen = PV_SCENARIOS
+        load = LOAD_PROFILE
+        n_scen = int(pv_scen.shape[0])
+        sim_func = simulate_year_nb
+
+        total_npv = 0.0
+        annual_served_list = []
+        annual_unmet_list = []
+        total_outage = []
+        total_interrupts = []
+
+        for year in range(N_YEARS):
+            # inflate diesel (and OM if desired) using INFLATION_RATE
+            diesel_price_year = DIESEL_PRICE * ((1 + INFLATION_RATE) ** year)
+            # simulate all scenarios for this year
+            year_results = [sim_func(pv_scen[s], load, design[0], design[1], design[2], design[3],
+                                     year, diesel_price_year, DOD_MAX, TEMP_AVG) for s in range(n_scen)]
+            fuel_y, served_y, unmet_y, outage_y, interrupts_y = zip(*year_results)
+            avg_fuel_l = np.mean(fuel_y)
+            avg_fuel_usd = avg_fuel_l * diesel_price_year
+            discount = (1 + DISCOUNT_RATE) ** year if year > 0 else 1.0
+            total_npv += (OM_RATE * design[0] * COST_PV + avg_fuel_usd) / discount
+            annual_served_list.append(np.mean(served_y))
+            annual_unmet_list.append(np.mean(unmet_y))
+            total_outage.extend(outage_y)
+            total_interrupts.extend(interrupts_y)
+
+        capex = (design[0] * COST_PV + design[1] * COST_BATT +
+                 max(design[2], design[0]) * COST_INV + design[3] * COST_GEN)
+        crf = DISCOUNT_RATE * (1 + DISCOUNT_RATE) ** N_YEARS / ((1 + DISCOUNT_RATE) ** N_YEARS - 1 + 1e-12)
+        annual_om_fuel = total_npv *crf
+        energy_annual_avg = np.mean(annual_served_list) + 1e-12
+        lcoe = (capex * crf + annual_om_fuel) / energy_annual_avg
+
+        saidi = np.percentile(total_outage, 90) if len(total_outage) else np.nan
+        annual_demand = np.sum(load)
+        lpsp = np.percentile(np.array(annual_unmet_list) / (annual_demand + 1e-12), 90) if len(annual_unmet_list) else np.nan
+        saifi = np.percentile(total_interrupts, 90) if len(total_interrupts) else np.nan
+
+        logging.debug("Design: %s | LCOE: %.4f | SAIDI: %.2f | LPSP: %.4f",
+                      np.array_str(np.array(design)), lcoe, saidi, lpsp)
+        return [lcoe, saidi, lpsp, saifi]
+    except Exception:
+        logging.exception("Error in evaluate_design")
+        return [1e9, 8760 * N_YEARS, 1.0, 8760 * N_YEARS]
+
+# ------------------ Problem wrapper ------------------
+class MicrogridProblem(Problem):
+    # Añadimos saidi_max y lpsp_max aquí
+    def __init__(self, n_var, xl, xu, saidi_max, lpsp_max, pool=None):
+        super().__init__(n_var=n_var, n_obj=3, n_constr=2, xl=xl, xu=xu)
+        self.pool = pool
+        self.saidi_max = saidi_max
+        self.lpsp_max = lpsp_max
+
+    def _evaluate(self, X, out, *args, **kwargs):
+        designs = [X[i, :] for i in range(X.shape[0])]
+        if self.pool:
+            res = self.pool.map(evaluate_design, designs)
+        else:
+            res = [evaluate_design(d) for d in designs]
+        F = np.array([r[:3] for r in res])
+        
+        # Usamos las variables de la clase, no las constantes globales
+        G = np.column_stack([F[:, 1] - self.saidi_max, F[:, 2] - self.lpsp_max])
+        
+        out["F"] = F
+        out["G"] = G
+# ------------------ Worker initializer ------------------
+def _worker_init(pv_path, load, d_price, dod, temp, c_pv, c_batt, c_inv, c_gen, inflation):
+    """
+    This runs inside each worker process.
+    pv_path should be a .npy containing shape (N_scenarios, n_hours)
+    """
+    global PV_SCENARIOS, LOAD_PROFILE, DIESEL_PRICE, DOD_MAX, TEMP_AVG
+    global COST_PV, COST_BATT, COST_INV, COST_GEN, INFLATION_RATE, simulate_year_nb
+
+    try:
+        # load as memmap to save worker memory
+        PV_SCENARIOS = np.load(pv_path, mmap_mode='r')
+        assert PV_SCENARIOS.ndim == 2
+        LOAD_PROFILE = load
+    except Exception:
+        # fallback: load without memmap
+        PV_SCENARIOS = np.load(pv_path, allow_pickle=False)
+    LOAD_PROFILE = load
+    DIESEL_PRICE = d_price
+    DOD_MAX = dod
+    TEMP_AVG = temp
+    COST_PV = c_pv
+    COST_BATT = c_batt
+    COST_INV = c_inv
+    COST_GEN = c_gen
+    INFLATION_RATE = inflation
+
+    # compile numba version per worker if available
+    if NUMBA_AVAILABLE and njit is not None:
+        try:
+            simulate_year_nb = njit(simulate_year_py)
+        except Exception:
+            logging.warning("Numba compilation failed in worker; using pure Python simulate.")
+            simulate_year_nb = simulate_year_py
+    else:
+        simulate_year_nb = simulate_year_py
+
+# ------------------ PV loader + tmp file ------------------
+def load_pv_file_make_tmp(pv_file, load_len, scenarios_to_use):
+    """
+    Loads pv_file (.npz with key 'pv' or .npy). Ensures shape (N_scen, n_hours).
+    Returns tmp .npy path and the full loaded array (not memmap).
+    """
+    pv_path = Path(pv_file)
+    if not pv_path.exists():
+        raise FileNotFoundError(f"PV file not found: {pv_file}")
+
+    if pv_path.suffix == '.npz':
+        arr = np.load(pv_path, allow_pickle=False)
+        if 'pv' not in arr.files:
+            # if .npz but no 'pv' key, try first file
+            keys = arr.files
+            if len(keys) == 0:
+                raise KeyError("npz file empty")
+            pv_all = arr[keys[0]]
+        else:
+            pv_all = arr['pv']
+    else:
+        pv_all = np.load(pv_path, allow_pickle=False)
+
+    if pv_all.ndim == 1:
+        pv_all = pv_all.reshape(1, -1)
+
+    n0, n1 = pv_all.shape
+    # detect transposed (n_hours, N_scen)
+    if n0 == load_len and n1 != load_len:
+        logging.info("Detected transposed pv array (n_hours, N); transposing to (N, n_hours).")
+        pv_all = pv_all.T
+
+    # align hours to load_len
+    if pv_all.shape[1] != load_len:
+        if pv_all.shape[1] > load_len:
+            logging.warning("PV scenarios have more hours (%d) than load (%d); truncating.", pv_all.shape[1], load_len)
+            pv_all = pv_all[:, :load_len]
+        else:
+            pad_width = load_len - pv_all.shape[1]
+            logging.warning("PV scenarios have fewer hours (%d) than load (%d); padding with zeros.", pv_all.shape[1], load_len)
+            pv_all = np.hstack([pv_all, np.zeros((pv_all.shape[0], pad_width), dtype=pv_all.dtype)])
+
+    # select first scenarios_to_use
+    pv_data = pv_all[:scenarios_to_use, :]
+
+    # save temporary npy for workers (unique per process)
+    tmp = Path(tempfile.gettempdir()) / f"pv_tmp_{os.getpid()}.npy"
+    np.save(tmp, pv_data)
+    return str(tmp), pv_all
+
+# ------------------ Main ------------------
+def main():
+    parser = argparse.ArgumentParser(description="Optimización de microrred aislada con NSGA-II (parcheado)")
+    parser.add_argument("--pv-file", required=True, help=".npz (key 'pv') or .npy")
+    parser.add_argument("--load-file", required=True, help="CSV horario con columna 'potencia_kw'")
+    parser.add_argument("--diesel-price", type=float, default=1.45)
+    parser.add_argument("--dod-max", type=float, default=0.8)
+    parser.add_argument("--temp-avg", type=float, default=15.0)
+    parser.add_argument("--cost_pv", type=float, default=250.0)
+    parser.add_argument("--cost_batt", type=float, default=110.0)
+    parser.add_argument("--cost_inv", type=float, default=250.0)
+    parser.add_argument("--cost_gen", type=float, default=400.0)
+    parser.add_argument("--scenarios-to-use", type=int, default=30)
+    parser.add_argument("--pop-size", type=int, default=50)
+    parser.add_argument("--n-gen", type=int, default=50)
+    parser.add_argument("--n-eval", type=int, default=10000)
+    parser.add_argument("--time-limit", type=int, default=3600)
+    parser.add_argument("--termination-type", type=str, default="n_gen", choices=["n_gen", "n_eval", "time"])
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--inflation-rate", type=float, default=0.00, help="Tasa de inflación anual para combustible/OM (p.ej. 0.05)")
+    parser.add_argument("--saidi-thresh", type=float, default=5.0, help="Umbral SAIDI para marcar 'confiable'")
+    parser.add_argument("--lpsp-thresh", type=float, default=0.01, help="Umbral LPSP para marcar 'confiable'")
+    args = parser.parse_args()
+
+    logging.info("Cargando demanda: %s", args.load_file)
+    df_load = pd.read_csv(args.load_file)
+    if 'potencia_kw' not in df_load.columns:
+        logging.error("El CSV de demanda debe tener columna 'potencia_kw'")
+        sys.exit(1)
+    load = df_load["potencia_kw"].to_numpy()
+    load = np.clip(load, 0.0, None)
+    load_len = len(load)
+    logging.info("Load shape: %s", load.shape)
+
+    tmp_path_str, pv_all_full = load_pv_file_make_tmp(args.pv_file, load_len, args.scenarios_to_use)
+    logging.info("PV scenarios loaded: full shape %s -> tmp %s", pv_all_full.shape, tmp_path_str)
+
+    # create pool with initializer
+    pool = mp.Pool(processes=args.workers, initializer=_worker_init,
+                   initargs=(tmp_path_str, load, args.diesel_price, args.dod_max, args.temp_avg,
+                             args.cost_pv, args.cost_batt, args.cost_inv, args.cost_gen, args.inflation_rate))
+
+    peak = float(np.max(load))
+    problem = MicrogridProblem(4,
+                               xl=[0.1 * peak, 0.5 * peak, 0.5 * peak, 0.1 * peak],
+                               xu=[50.0 * peak, 200.0 * peak, 50.0 * peak, 50.0 * peak],
+                               saidi_max=args.saidi_thresh, # <-- ¡Conexión hecha!
+                               lpsp_max=args.lpsp_thresh,   # <-- ¡Conexión hecha!
+                               pool=pool)
+
+    algorithm = NSGA2(pop_size=args.pop_size,
+                      sampling=FloatRandomSampling(),
+                      crossover=SBX(prob=0.9, eta=15),
+                      mutation=PM(eta=20))
+
+    logging.info("Ejecutando NSGA-II... termination=%s", args.termination_type)
+    if args.termination_type == "n_gen":
+        termination = get_termination("n_gen", args.n_gen)
+    elif args.termination_type == "n_eval":
+        termination = get_termination("n_eval", args.n_eval)
+    else:
+        termination = get_termination("time", args.time_limit)
+
+    res = minimize(problem, algorithm, termination, seed=args.seed, verbose=True)
+
+    if res.F is not None and len(res.F) > 0:
+        try:
+            # DataFrame completo del frente
+            df_out = pd.DataFrame(res.X, columns=["PV_kW", "Batt_kWh", "Inv_kW", "Gen_kW"])
+            n_obj = res.F.shape[1]
+            obj_cols = ["LCOE", "SAIDI", "LPSP"]
+            if n_obj >= 4:
+                obj_cols = ["LCOE", "SAIDI", "LPSP", "SAIFI"]
+            for i, name in enumerate(obj_cols):
+                df_out[name] = res.F[:, i]
+
+            # Save full Pareto
+            full_csv = "pareto_results_full.csv"
+            df_out.to_csv(full_csv, index=False)
+            logging.info("Frente de Pareto completo guardado en %s (n=%d)", os.path.abspath(full_csv), len(df_out))
+
+            # Select 3 highlighted designs
+            SAIDI_THRESH = args.saidi_thresh
+            LPSP_THRESH = args.lpsp_thresh
+
+            # cheapest
+            idx_cheapest = int(np.argmin(df_out["LCOE"].values))
+            cheapest = df_out.iloc[[idx_cheapest]].copy()
+            cheapest.insert(0, "label", "cheapest")
+
+            # most expensive
+            idx_most_exp = int(np.argmax(df_out["LCOE"].values))
+            most_exp = df_out.iloc[[idx_most_exp]].copy()
+            most_exp.insert(0, "label", "most_expensive")
+
+            # best_knee via normalized LCOE+SAIDI
+            vals = df_out[["LCOE", "SAIDI"]].to_numpy()
+            rngs = vals.max(axis=0) - vals.min(axis=0)
+            rngs[rngs == 0] = 1.0
+            vals_norm = (vals - vals.min(axis=0)) / rngs
+            dists = np.linalg.norm(vals_norm, axis=1)
+            idx_knee = int(np.argmin(dists))
+            best_knee = df_out.iloc[[idx_knee]].copy()
+            best_knee.insert(0, "label", "best_knee")
+
+            # concat and save the 3-row CSV
+            best_df = pd.concat([best_knee, cheapest, most_exp], ignore_index=True)
+            best_csv = "best_designs.csv"
+            best_df.to_csv(best_csv, index=False)
+            logging.info("CSV con 3 diseños guardado en %s", os.path.abspath(best_csv))
+
+            # Log info + threshold checks
+            def check_row(row):
+                return (row["SAIDI"] < SAIDI_THRESH) and (row["LPSP"] < LPSP_THRESH)
+
+            for label, row in best_df.set_index("label").iterrows():
+                ok = check_row(row)
+                logging.info("%s → LCOE=%.4f | SAIDI=%.2f | LPSP=%.4f | Meets: SAIDI<%.2f, LPSP<%.3f => %s",
+                             label, row["LCOE"], row["SAIDI"], row["LPSP"], SAIDI_THRESH, LPSP_THRESH, "YES" if ok else "NO")
+
+            # Optional: produce a basic Pareto scatter plot with markers for the 3 designs
+            try:
+                fig, ax = plt.subplots(figsize=(8,6))
+                sc = ax.scatter(df_out["LCOE"], df_out["SAIDI"], c=df_out["LPSP"], cmap='viridis', alpha=0.8, s=30)
+                # highlight points
+                ax.scatter(cheapest["LCOE"], cheapest["SAIDI"], facecolors='none', edgecolors='green', s=200, linewidths=2, label='Menos costoso')
+                ax.scatter(most_exp["LCOE"], most_exp["SAIDI"], facecolors='none', edgecolors='blue', s=200, linewidths=2, label='Más costoso')
+                ax.scatter(best_knee["LCOE"], best_knee["SAIDI"], marker='*', color='red', s=300, label='Mejor (knee)')
+                ax.set_xlabel("LCOE (USD/kWh)")
+                ax.set_ylabel("SAIDI (h/año)")
+                ax.set_title("Frente de Pareto - Microrred")
+                cbar = fig.colorbar(sc, ax=ax)
+                cbar.set_label("LPSP")
+                ax.legend()
+                plt.tight_layout()
+                plt.savefig("pareto_results_marked.png", dpi=300)
+                logging.info("Figura pareto_results_marked.png guardada.")
+            except Exception:
+                logging.exception("Error generando figura pareto.")
+
+        except Exception:
+            logging.exception("Error guardando resultados.")
+    else:
+        logging.warning("No se encontraron soluciones viables.")
+
+    # cleanup pool + tmp file
+    if pool is not None:
+        try:
+            pool.close()
+            pool.join()
+        except Exception:
+            try:
+                pool.terminate()
+            except Exception:
+                pass
+
+    try:
+        os.remove(tmp_path_str)
+    except Exception:
+        logging.debug("No se pudo eliminar el archivo temporal %s", tmp_path_str)
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
+    main()
+
