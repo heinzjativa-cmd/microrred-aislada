@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+montecarlofinal.py → VERSIÓN CORREGIDA Y LISTA PARA EJECUTAR
+
+- Genera pv_scenarios.npz (comprimido con metadatos) y pv_vector.npy para PSO.py
+- Crea y guarda las 6 figuras en outputs/
+- KS test de validación
+- Seasonal bootstrap por mes
+- STD=0.06 realista
+
+Ejecución:
+    python3 montecarlofinal_corrected.py
+
+Ajusta CSV_PATH si es necesario.
+"""
+
+import logging
+import os
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.stats import ks_2samp
+from tqdm import tqdm
+
+# ----------------- CONFIGURACIÓN -----------------
+CSV_PATH = "/Users/christian/Desktop/PROGRAMASFINAL/MONTECARLOS/Quito.csv"
+OUTDIR = str(Path(CSV_PATH).parent / "outputs")
+os.makedirs(OUTDIR, exist_ok=True)
+
+N_MONTECARLO = 2000
+MONTE_STD = 0.06
+SYSTEM_LOSS = 0.15
+INVERTER_EFF = 0.96
+DERATE = (1.0 - SYSTEM_LOSS) * INVERTER_EFF
+FORCE_DT_H = None
+
+# logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# ----------------- FUNCIONES -----------------
+
+def detect_header_start(path: Path, marker="YEAR"):
+    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+        for i, line in enumerate(f):
+            if line.strip().upper().startswith(marker):
+                return i, line.strip()
+    return 0, None
+
+
+def robust_read_nasa_power(path):
+    path = Path(path)
+    start, header_line = detect_header_start(path, marker="YEAR")
+    if header_line is None:
+        skiprows = 0
+        sep = r'\s+|,|\t'
+    else:
+        skiprows = start
+        sep = r'\s+' if '\t' not in header_line and ',' not in header_line else r'\t|,'
+
+    df = pd.read_csv(path, skiprows=skiprows, sep=sep, engine='python', on_bad_lines='skip')
+    df.columns = [str(c).strip() for c in df.columns]
+    cols_map = {c.upper(): c for c in df.columns}
+
+    def find_col(prefixes):
+        for p in prefixes:
+            for cu, orig in cols_map.items():
+                if cu.startswith(p):
+                    return orig
+        return None
+
+    year_col = find_col(["YEAR", "YR"])
+    month_col = find_col(["MO", "MM", "MONTH"])
+    day_col = find_col(["DY", "DD", "DAY"])
+    hour_col = find_col(["HR", "HOUR", "HH"])
+
+    irr_col = find_col(["ALLSKY_SFC_SW_DWN", "ALLSKY", "SW_DWN", "GHI"])
+    if irr_col is None:
+        raise ValueError(f"No se encontró columna de irradiancia. Columnas: {list(df.columns)}")
+
+    df['datetime'] = pd.to_datetime(
+        df[[year_col, month_col, day_col, hour_col]].rename(columns={
+            year_col: 'year', month_col: 'month', day_col: 'day', hour_col: 'hour'
+        }), errors='coerce'
+    )
+    df = df.dropna(subset=['datetime']).set_index('datetime').sort_index()
+    df['GHI'] = pd.to_numeric(df[irr_col], errors='coerce')
+    return df[['GHI']]
+
+
+def detect_interval_hours(index: pd.DatetimeIndex) -> float:
+    if FORCE_DT_H is not None:
+        return float(FORCE_DT_H)
+    diffs = np.diff(index.values).astype('timedelta64[s]').astype(float)
+    if len(diffs) == 0:
+        return 1.0
+    return round(np.median(diffs) / 3600.0, 6)
+
+
+# ----------------- EJECUCIÓN PRINCIPAL -----------------
+
+def main():
+    logging.info("Leyendo archivo: %s", CSV_PATH)
+    df = robust_read_nasa_power(CSV_PATH)
+    logging.info("Primeras filas:\n%s", df.head(3))
+
+    df['GHI'] = df['GHI'].replace(-999, np.nan).clip(lower=0)
+    n_nan = df['GHI'].isna().sum()
+    if n_nan > 0 and n_nan / len(df) < 0.2:
+        df['GHI'] = df['GHI'].interpolate(method='time', limit_direction='both')
+    df = df.dropna(subset=['GHI'])
+
+    # Handle leap years by removing Feb 29 data to standardize to non-leap years
+    leap_mask = (df.index.month == 2) & (df.index.day == 29)
+    if leap_mask.any():
+        logging.info("Found %d leap day hours. Removing them to standardize data.", leap_mask.sum())
+        df = df[~leap_mask]
+
+    DT_H = detect_interval_hours(df.index)
+    dt_hours = DT_H
+    logging.info("Intervalo detectado: %s horas", DT_H)
+
+    df['PV_per_kWp_kW'] = (df['GHI'] / 1000.0) * DERATE
+
+    # ==================== MONTECARLO ====================
+    logging.info("Iniciando MonteCarlo con Seasonal Bootstrap (por mes) + ruido diario...")
+    monthly_kwh = (df['PV_per_kWp_kW'] * dt_hours).resample('M').sum()
+
+    rng = np.random.default_rng(42)
+    monthly_scenarios = np.zeros((N_MONTECARLO, 12))
+    for m in tqdm(range(1, 13), desc="Bootstrap mensual"):
+        month_data = monthly_kwh[monthly_kwh.index.month == m].values
+        if len(month_data) == 0:
+            month_data = monthly_kwh.mean()
+        bootstrapped = rng.choice(month_data, size=N_MONTECARLO, replace=True)
+        monthly_scenarios[:, m - 1] = bootstrapped
+
+    # aplicar ruido multiplicativo y evitar negativos
+    monthly_scenarios *= rng.normal(1.0, MONTE_STD, size=monthly_scenarios.shape)
+    monthly_scenarios = np.clip(monthly_scenarios, a_min=0.0, a_max=None)
+
+    daily_scenarios = np.zeros((N_MONTECARLO, 365))
+    days_per_month = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    for m in range(12):
+        daily_mean = monthly_scenarios[:, m] / days_per_month[m]
+        start = sum(days_per_month[:m])
+        daily_scenarios[:, start:start + days_per_month[m]] = daily_mean[:, np.newaxis]
+
+    # KS test
+    monthly_real_flat = monthly_kwh.values
+    monthly_mc_flat = monthly_scenarios.flatten()
+    ks_stat, p_val = ks_2samp(monthly_real_flat, monthly_mc_flat)
+    logging.info("KS Test validación: stat=%.3f, p-value=%.3f", ks_stat, p_val)
+    if p_val > 0.05:
+        logging.info("MonteCarlo fiel a los datos reales (p > 0.05)")
+    else:
+        logging.warning("Advertencia: Distribución MC difiere de real")
+
+    hourly_profile = df['PV_per_kWp_kW'].groupby(df.index.hour).mean().values
+    hourly_profile = hourly_profile / (hourly_profile.sum() + 1e-12)
+
+    # ============================================================
+    # FORZAR ESCENARIOS ANUALES (8760 h) – CORRECCIÓN CLAVE NSGA-II
+    # ============================================================
+    # 1 año exacto (365 días)
+    daily_annual = daily_scenarios[:, :365]  # (N_MC, 365)
+
+    # Expandir a horas (24 h/día)
+    daily_repeated = np.repeat(daily_annual, 24, axis=1)  # (N_MC, 8760)
+
+    # Perfil horario normalizado (24 h) repetido para 365 días -> 8760 long
+    hourly_factors = np.tile(hourly_profile, 365)  # (8760,)
+
+    # Escenarios horarios finales (N_MC, 8760)
+    mc_hourly = daily_repeated * hourly_factors
+
+    # Evitar valores negativos por ruido multiplicativo
+    mc_hourly = np.clip(mc_hourly, a_min=0.0, a_max=None)
+
+    # Comprobación de forma esperada
+    if mc_hourly.shape[1] != 8760:
+        raise RuntimeError(f"mc_hourly debe tener 8760 horas por escenario, tiene {mc_hourly.shape[1]}")
+
+    # Percentiles horarios (vector de 8760)
+    p10 = np.percentile(mc_hourly, 10, axis=0)
+    p50 = np.percentile(mc_hourly, 50, axis=0)
+    p90 = np.percentile(mc_hourly, 90, axis=0)
+
+    # Si df tiene longitud distinta a 8760, repetir/recortar percentiles para encajar
+    n_df = len(df)
+    if n_df == 8760:
+        df['P10_kWpkWp'] = p10
+        df['P50_kWpkWp'] = p50
+        df['P90_kWpkWp'] = p90
+    else:
+        reps = (n_df // 8760) + 1
+        p10_rep = np.tile(p10, reps)[:n_df]
+        p50_rep = np.tile(p50, reps)[:n_df]
+        p90_rep = np.tile(p90, reps)[:n_df]
+        df['P10_kWpkWp'] = p10_rep
+        df['P50_kWpkWp'] = p50_rep
+        df['P90_kWpkWp'] = p90_rep
+
+    df['Base_kWpkWp'] = df['PV_per_kWp_kW']
+
+    logging.info("MonteCarlo completado: %d escenarios × %d horas (por escenario)", mc_hourly.shape[0], mc_hourly.shape[1])
+
+    # ----------------- GUARDAR ARCHIVOS PARA NSGA-II -----------------
+    logging.info("Guardando archivos para NSGA-II...")
+
+    # guardar vector base (float32 para ahorrar memoria)
+    np.save(Path(OUTDIR) / "pv_vector.npy", df['Base_kWpkWp'].values.astype(np.float32))
+
+    # seleccionar y guardar escenarios (comprimido con metadatos)
+    N_SCENARIOS = 1000
+    rng = np.random.default_rng(42)
+    selected_idx = rng.choice(mc_hourly.shape[0], size=N_SCENARIOS, replace=False)
+    selected_scenarios = mc_hourly[selected_idx, :].astype(np.float32)
+
+    # verificación
+    assert selected_scenarios.shape[1] == 8760, f"Esperado 8760 horas por escenario, obtenido {selected_scenarios.shape[1]}"
+
+    np.savez_compressed(Path(OUTDIR) / "pv_scenarios.npz",
+                        pv=selected_scenarios,
+                        n_scenarios=N_SCENARIOS,
+                        n_hours=selected_scenarios.shape[1],
+                        seed=42,
+                        derate=DERATE)
+
+    logging.info("Archivos generados en %s", OUTDIR)
+    logging.info("- pv_vector.npy → %s", df['Base_kWpkWp'].shape)
+    logging.info("- pv_scenarios.npz → %s", selected_scenarios.shape)
+
+    # ----------------- GENERAR LAS 6 FIGURAS -----------------
+    logging.info("Generando las 6 figuras clave...")
+    daily_kwh = (df['PV_per_kWp_kW'] * dt_hours).resample('D').sum()
+    annual_real = daily_kwh.resample('Y').sum()
+    annual_mc = np.sum(daily_scenarios, axis=1)
+
+    # Figura 1
+    plt.figure(figsize=(10, 5.5))
+    annual_mc_clean = annual_mc[~np.isnan(annual_mc)]
+    media_real = annual_real.mean()
+    p10_a = np.percentile(annual_mc_clean, 10)
+    p90_a = np.percentile(annual_mc_clean, 90)
+    plt.hist(annual_mc_clean, bins=60, alpha=0.8, color='#D3D3D3', edgecolor='black', label='2000 años sintéticos')
+    plt.axvline(media_real, color='red', linewidth=3, label=f'Media real: {media_real:.0f} kWh/kWp/año')
+    plt.axvline(p10_a, color='navy', linestyle='--', linewidth=2.5, label=f'P10 = {p10_a:.0f}')
+    plt.axvline(p90_a, color='#77DD77', linestyle='--', linewidth=2.5, label=f'P90 = {p90_a:.0f}')
+    plt.title('Distribución de la energía anual FV\nQuito – NASA POWER + MonteCarlo', fontsize=14, fontweight='bold')
+    plt.xlabel('Energía anual específica [kWh/kWp/año]')
+    plt.ylabel('Frecuencia')
+    plt.legend(fontsize=11)
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(Path(OUTDIR) / "1_Energia_Anual_Distribucion.png", dpi=300, bbox_inches='tight')
+    plt.close()
+
+# ----------------- FIGURA 2: BANDA DE INCERTIDUMBRE (14 DÍAS) -----------------
+    plt.rcParams.update({
+        # Fuentes
+        'font.family': 'sans-serif',
+        'font.sans-serif': ['Arial', 'Helvetica', 'DejaVu Sans'],
+        'font.size': 14,              # Tamaño base
+        'axes.labelsize': 16,         # Tamaño de títulos de ejes (X e Y)
+        'axes.titlesize': 18,         # Tamaño del título principal
+        'xtick.labelsize': 14,        # Tamaño de los números en el eje X
+        'ytick.labelsize': 14,        # Tamaño de los números en el eje Y
+        'legend.fontsize': 14,        # Tamaño de la fuente de la leyenda
+        'figure.titlesize': 18,
+        # Grilla
+        'axes.grid': True,            # Grilla activada por defecto
+        'grid.alpha': 0.4,            # Transparencia de la grilla
+        'grid.color': '#b0b0b0',      # Color gris suave para la grilla
+        'grid.linestyle': ':',        # Línea punteada para la grilla (menos intrusiva)
+        # Líneas y marcadores
+        'lines.linewidth': 2,         # Grosor de línea base
+        # Leyenda
+        'legend.frameon': True,       # Marco en la leyenda
+        'legend.fancybox': False,     # Marco cuadrado (más formal)
+        'legend.edgecolor': 'black',  # Borde negro fino en la leyenda
+    })
+
+    # Seleccionamos los primeros 14 días (14 * 24 horas)
+    n14 = 14 * 24
+    ts14 = df.index[:n14]
+
+    plt.figure(figsize=(13, 6))
+
+    # 1. Datos Medidos Reales (Gris oscuro, línea sólida fina de fondo)
+    plt.plot(ts14, df['Base_kWpkWp'][:n14], 
+             color='#51d1f6',         # Gris neutro 
+             linewidth=1.2, 
+             alpha=0.9,               # Ligeramente transparente
+             label='Medido (NASA POWER)')
+
+    # 2. Banda de incertidumbre (Azul suave transparente)
+    plt.fill_between(ts14, df['P10_kWpkWp'][:n14], df['P90_kWpkWp'][:n14], 
+                     color='steelblue',   
+                     alpha=0.3,           
+                     label='Banda de Incertidumbre (P10-P90)')
+
+    # 3. Línea de tendencia MonteCarlo (Negra entrecortada)
+    plt.plot(ts14, df['P50_kWpkWp'][:n14], 
+             color='black', 
+             linestyle='--',          
+             linewidth=1.5,           
+             label='Tendencia Central (P50)')
+
+    plt.title('Banda de Incertidumbre FV y Valores Medidos - 14 Días', fontweight='bold')
+    plt.ylabel('Potencia específica [kW/kWp]')
+    plt.xlabel('Fecha y Hora')
+    plt.legend(loc='upper right')
+    plt.xticks(rotation=15)
+    plt.tight_layout()
+    plt.savefig(Path(OUTDIR) / "2_Banda_Incertidumbre_14dias.png", dpi=300)
+    plt.close()
+    # ------------------------------------------------------------------------------
+    # Figura 3: Perfil horario típico
+    hourly_p50 = df['P50_kWpkWp'].groupby(df.index.hour).mean()
+    plt.figure(figsize=(9, 5.5))
+    plt.plot(hourly_p50.index, hourly_p50.values, 'o-', color='darkorange', markersize=8, linewidth=3.5)
+    plt.title('Perfil horario típico (P50)\nQuito – NASA POWER', fontsize=14, fontweight='bold')
+    plt.xlabel('Hora del día')
+    plt.ylabel('Potencia específica [kW/kWp]')
+    plt.grid(alpha=0.3)
+    plt.xlim(0, 23)
+    plt.tight_layout()
+    plt.savefig(Path(OUTDIR) / "3_Perfil_Horario_Tipico.png", dpi=300, bbox_inches='tight')
+    plt.close()
+
+    # Figura 4: Boxplot mensual
+    monthly = daily_kwh.resample('M').sum().to_frame(name='kWh/kWp/mes')
+    monthly['Mes'] = monthly.index.month
+    plt.figure(figsize=(11, 5.5))
+    monthly.boxplot(column='kWh/kWp/mes', by='Mes', grid=False, patch_artist=True,
+                    boxprops=dict(facecolor='lightblue', color='black'),
+                    medianprops=dict(color='red', linewidth=2))
+    plt.title('Distribución mensual de energía FV', fontsize=14, fontweight='bold')
+    plt.suptitle('')
+    plt.xlabel('Mes')
+    plt.ylabel('Energía mensual [kWh/kWp/mes]')
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(Path(OUTDIR) / "4_Boxplot_Mensual.png", dpi=300, bbox_inches='tight')
+    plt.close()
+
+    # Figura 5: Comparación 7 días
+    N7 = min(len(df), 24 * 7)
+    ts7 = df.index[:N7]
+    plt.figure(figsize=(13, 5.5))
+    plt.plot(ts7, df['Base_kWpkWp'][:N7], label='Medido', color='#808080', linewidth=2)
+    plt.plot(ts7, df['P50_kWpkWp'][:N7], label='P50 MonteCarlo', color='#FFD1DC', linewidth=2.5)
+    plt.plot(ts7, df['P10_kWpkWp'][:N7], '--', label='P10', color='#ADD8E6', linewidth=2)
+    plt.plot(ts7, df['P90_kWpkWp'][:N7], '--', label='P90', color='#808080', linewidth=2)
+    plt.title('Comparación: serie medida vs MonteCarlo (7 días)', fontsize=16, fontweight='bold')
+    plt.ylabel('kW/kWp')
+    plt.legend(fontsize=14)
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(Path(OUTDIR) / "5_Comparacion_7dias.png", dpi=350, bbox_inches='tight')
+    plt.close()
+
+    # Figura 6: Energía diaria últimos 90 días
+    last90 = daily_kwh.tail(90)
+    plt.figure(figsize=(12, 5))
+    plt.plot(last90.index, last90.values, color='steelblue', linewidth=1.8)
+    plt.title('Energía diaria FV – Últimos 90 días', fontsize=14, fontweight='bold')
+    plt.ylabel('kWh/kWp/día')
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(Path(OUTDIR) / "6_Energia_Diaria_90dias.png", dpi=300, bbox_inches='tight')
+    plt.close()
+
+    # ----------------- CONFIRMACIÓN FINAL -----------------
+    logging.info("¡PROCESO COMPLETADO CON ÉXITO!")
+    logging.info("Archivos generados en carpeta: %s", OUTDIR)
+    logging.info("- pv_vector.npy (vector base)")
+    logging.info("- pv_scenarios.npz (escenarios Monte Carlo para PSO.py)")
+    logging.info("- 1_Energia_Anual_Distribucion.png")
+    logging.info("- 2_Banda_Incertidumbre_14dias.png")
+    logging.info("- 3_Perfil_Horario_Tipico.png")
+    logging.info("- 4_Boxplot_Mensual.png")
+    logging.info("- 5_Comparacion_7dias.png")
+    logging.info("- 6_Energia_Diaria_90dias.png")
+    logging.info("Ahora puedes usar pv_scenarios.npz en tu PSO.py")
+    logging.info("Ejecuta PSO.py con: python3 PSO.py --pv-file outputs/pv_scenarios.npz --load-file demanda.csv --scenarios-to-use 50")
+
+
+if __name__ == "__main__":
+    main()
